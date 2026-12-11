@@ -19,6 +19,17 @@ import math
 import torch
 
 
+def _cis(angle_num: torch.Tensor, denom: int, dtype, device):
+    """(cos, sin) of -2*pi * angle_num / denom, computed in fp64 on the host.
+
+    angle_num is an integer tensor; it is reduced mod denom first so the
+    angle stays in one period (keeps fp64 trig exact for huge n1*kM products).
+    """
+    theta = (-2.0 * math.pi / denom) * (angle_num % denom).to(torch.float64)
+    return (torch.cos(theta).to(dtype=dtype, device=device),
+            torch.sin(theta).to(dtype=dtype, device=device))
+
+
 # =============================================================================
 # Pattern 1: radix-2 length-N/2 twiddles  (F2, F3)
 # =============================================================================
@@ -33,7 +44,8 @@ def make_radix2_twiddles(
     Used by the radix-2 butterfly: stage s reads twiddle at index
     (k & (2**s - 1)) * (N >> (s+1)), so the table only needs the lower half
     of one full period."""
-    raise NotImplementedError("TODO: implement make_radix2_twiddles")
+    k = torch.arange(N // 2, dtype=torch.int64)
+    return _cis(k, N, dtype, device)
 
 
 # =============================================================================
@@ -79,7 +91,27 @@ def make_radix16_twiddles(
     where e_{L-1-j}_value(c) reads the base-16 digit of c at the position
     given by _column_axis_labeling(L)[s].
     """
-    raise NotImplementedError("TODO: implement make_radix16_twiddles")
+    L = round(math.log(N, 16))
+    assert 16 ** L == N, f"N must be a power of 16; got {N}"
+    cols = N // 16
+    labeling = _column_axis_labeling(L)
+    m = torch.arange(16, dtype=torch.int64)[:, None]          # (16, 1)
+    c = torch.arange(cols, dtype=torch.int64)                 # (cols,)
+    tw_re = torch.empty((L, 16, cols), dtype=torch.float16, device=device)
+    tw_im = torch.empty((L, 16, cols), dtype=torch.float16, device=device)
+    for s in range(L):
+        # c flattens axis positions 1..L-1 row-major, so the label at tuple
+        # index p owns the base-16 digit of c with weight 16^(L-2-p).
+        t = torch.zeros(cols, dtype=torch.int64)
+        for p, (kind, idx) in enumerate(labeling[s]):
+            if kind != 'e':
+                continue                    # not-yet-transformed input digit
+            j = L - 1 - idx                 # label is e_{L-1-j}
+            digit = (c // 16 ** (L - 2 - p)) % 16
+            t += digit * 16 ** j
+        re, im = _cis(m * t[None, :], 16 ** (s + 1), torch.float16, device)
+        tw_re[s], tw_im[s] = re, im
+    return tw_re, tw_im
 
 
 # =============================================================================
@@ -100,7 +132,9 @@ def make_bailey_cross_twiddles(
     F5/F6/F7 call it with dtype=torch.float16 (the tcFFT tier is fp16). The
     Bailey identity holds for any N >= m0 * M; in practice N == m0 * M.
     """
-    raise NotImplementedError("TODO: implement make_bailey_cross_twiddles")
+    n1 = torch.arange(m0, dtype=torch.int64)[:, None]
+    kM = torch.arange(M, dtype=torch.int64)[None, :]
+    return _cis(n1 * kM, N, dtype, device)
 
 
 # =============================================================================
@@ -116,7 +150,8 @@ def make_dft_matrix(
 
     W[j, k] = exp(-2*pi*i * j * k / N). Used by F1 (DFT-as-complex-matmul).
     """
-    raise NotImplementedError("TODO: implement make_dft_matrix")
+    j = torch.arange(N, dtype=torch.int64)
+    return _cis(j[:, None] * j[None, :], N, dtype, device)
 
 
 def make_dft_R_padded(
@@ -129,7 +164,12 @@ def make_dft_R_padded(
     first R columns are F_R (rows wrap mod R), take the first R output rows.
     This makes the >=16x16 tl.dot requirement hold for all R in {2, 4, 8, 16}.
     """
-    raise NotImplementedError("TODO: implement make_dft_R_padded")
+    assert R in (2, 4, 8, 16), f"R must be in {{2, 4, 8, 16}}; got {R}"
+    j = torch.arange(16, dtype=torch.int64)[:, None]    # output index (wraps mod R)
+    k = torch.arange(16, dtype=torch.int64)[None, :]    # input index
+    re, im = _cis((j % R) * k, R, torch.float16, device)
+    live = (k < R).to(device)                            # columns >= R only ever see zero padding
+    return re * live, im * live
 
 
 def bit_reversal_perm(N: int, device: str = 'cuda') -> torch.Tensor:
@@ -138,4 +178,10 @@ def bit_reversal_perm(N: int, device: str = 'cuda') -> torch.Tensor:
     rev[i] is the integer whose n_bits=log2(N) binary representation is i's
     bits in reversed order.
     """
-    raise NotImplementedError("TODO: implement bit_reversal_perm")
+    n_bits = N.bit_length() - 1
+    assert 1 << n_bits == N, f"N must be a power of 2; got {N}"
+    i = torch.arange(N, dtype=torch.int64)
+    rev = torch.zeros(N, dtype=torch.int64)
+    for b in range(n_bits):
+        rev |= ((i >> b) & 1) << (n_bits - 1 - b)
+    return rev.to(dtype=torch.int32, device=device)

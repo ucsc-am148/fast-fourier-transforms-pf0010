@@ -48,9 +48,12 @@ def _cdot(a_re, a_im, b_re, b_im):
     four-tl.dot expansion at each call site -- implement once here, call
     everywhere.
 
-    TODO: implement.
     """
-    pass
+    y_re = (tl.dot(a_re, b_re, out_dtype=tl.float32)
+            - tl.dot(a_im, b_im, out_dtype=tl.float32))
+    y_im = (tl.dot(a_re, b_im, out_dtype=tl.float32)
+            + tl.dot(a_im, b_re, out_dtype=tl.float32))
+    return y_re, y_im
 
 
 # =============================================================================
@@ -68,7 +71,14 @@ def f6_factor(N: int) -> list[int]:
         65536 -> [256, 256]         1048576 -> [256, 256, 16]
         64 -> [16, 4]               2 -> [2]
     """
-    raise NotImplementedError("TODO: implement f6_factor")
+    assert N >= 2 and (N & (N - 1)) == 0, f"N must be a power of 2 >= 2; got {N}"
+    k = N.bit_length() - 1              # N = 2^k
+    n256, rest = divmod(k, 8)           # each 256-chunk eats 8 bits
+    n16, small_bits = divmod(rest, 4)   # each 16-chunk eats 4 bits
+    chunks = [256] * n256 + [16] * n16
+    if small_bits:
+        chunks.append(1 << small_bits)  # leftover 2, 4 or 8
+    return chunks
 
 
 f7_factor = f6_factor   # F7 reuses F6's chunk recipe
@@ -102,9 +112,37 @@ def f1_kernel(
     is fp32. Allocations in `f1_alloc` already match this -- x_re/x_im are
     fp16, y_re/y_im are fp32.
 
-    TODO: implement.
     """
-    pass
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_b = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)     # batch rows of this tile
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)     # output bins of this tile
+    mask_b = offs_b < B
+    mask_n = offs_n < N
+
+    acc_re = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    acc_im = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, N, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        mask_k = offs_k < N
+        # X tile: (BLOCK_M, BLOCK_K), x[b, k]
+        x_off = offs_b[:, None] * N + offs_k[None, :]
+        x_mask = mask_b[:, None] & mask_k[None, :]
+        x_re = tl.load(x_re_ptr + x_off, mask=x_mask, other=0.0)
+        x_im = tl.load(x_im_ptr + x_off, mask=x_mask, other=0.0)
+        # W^T tile: (BLOCK_K, BLOCK_N), W_T[k, n] = W[n, k]
+        w_off = offs_n[None, :] * N + offs_k[:, None]
+        w_mask = mask_k[:, None] & mask_n[None, :]
+        w_re = tl.load(W_re_ptr + w_off, mask=w_mask, other=0.0)
+        w_im = tl.load(W_im_ptr + w_off, mask=w_mask, other=0.0)
+        d_re, d_im = _cdot(x_re, x_im, w_re, w_im)
+        acc_re += d_re
+        acc_im += d_im
+
+    y_off = offs_b[:, None] * N + offs_n[None, :]
+    y_mask = mask_b[:, None] & mask_n[None, :]
+    tl.store(y_re_ptr + y_off, acc_re, mask=y_mask)
+    tl.store(y_im_ptr + y_off, acc_im, mask=y_mask)
 
 
 def f1_launch(x_re, x_im, W_re, W_im, y_re, y_im):
@@ -112,9 +150,18 @@ def f1_launch(x_re, x_im, W_re, W_im, y_re, y_im):
     (BLOCK_M, BLOCK_N) output square. tl.dot needs all three dims >=16, so B
     should be >= 16.
 
-    TODO: implement.
     """
-    raise NotImplementedError("TODO: implement f1_launch")
+    B, N = x_re.shape
+    # 64-wide output tiles are fastest once the problem is big enough to fill
+    # them (measured); small problems keep 32 so the tile is not mostly masked.
+    BLOCK_M = 64 if B >= 64 else 32
+    BLOCK_N = 64 if N >= 64 else 32
+    BLOCK_K = 32
+    grid = (triton.cdiv(B, BLOCK_M), triton.cdiv(N, BLOCK_N))
+    f1_kernel[grid](
+        x_re, x_im, W_re, W_im, y_re, y_im, B,
+        N=N, BLOCK_M=BLOCK_M, BLOCK_K=BLOCK_K, BLOCK_N=BLOCK_N,
+    )
 
 
 # =============================================================================
@@ -152,17 +199,70 @@ def f2_kernel(
     """Radix-2 Cooley-Tukey FFT in registers, with optional Bailey epilogue and
     strided store. log2(N) butterfly stages via tl.gather for partner shuffle.
 
-    TODO: implement.
     """
-    pass
+    pid = tl.program_id(0)
+    j = tl.arange(0, N)
+
+    # Bit-reversed load: v[j] = x[pid, rev[j]].
+    perm = tl.load(perm_ptr + j)
+    base = pid * N
+    v_re = tl.load(x_re_ptr + base + perm)
+    v_im = tl.load(x_im_ptr + base + perm)
+
+    # log2(N) butterfly stages, all in registers.
+    for s in tl.static_range(LOG2_N):
+        half = 1 << s
+        partner = j ^ half
+        upper = (j & half) != 0                 # j is the "minus" end of its pair
+        tw_idx = (j & (half - 1)) * (N >> (s + 1))
+        w_re = tl.load(tw_re_ptr + tw_idx)
+        w_im = tl.load(tw_im_ptr + tw_idx)
+        p_re = tl.gather(v_re, partner, 0)
+        p_im = tl.gather(v_im, partner, 0)
+        # a = lower element of the pair, b = upper element of the pair.
+        a_re = tl.where(upper, p_re, v_re)
+        a_im = tl.where(upper, p_im, v_im)
+        b_re = tl.where(upper, v_re, p_re)
+        b_im = tl.where(upper, v_im, p_im)
+        t_re = w_re * b_re - w_im * b_im        # t = w * b
+        t_im = w_re * b_im + w_im * b_re
+        v_re = tl.where(upper, a_re - t_re, a_re + t_re)
+        v_im = tl.where(upper, a_im - t_im, a_im + t_im)
+
+    if BAILEY_EPILOGUE:
+        # pid = (b, n1); multiply output bin k2 = j by w_Ntot^{n1 * k2}.
+        n1 = pid % OUTER_DIM
+        c_re = tl.load(bt_re_ptr + n1 * N + j)
+        c_im = tl.load(bt_im_ptr + n1 * N + j)
+        o_re = v_re * c_re - v_im * c_im
+        o_im = v_re * c_im + v_im * c_re
+        v_re = o_re
+        v_im = o_im
+
+    if STRIDED_STORE:
+        # pid = (b, k2); FFT bin j = k1. Write X[b, k1, k2] directly (absorbs T3).
+        b = pid // OUTER_DIM
+        k2 = pid % OUTER_DIM
+        out = b * N_TOTAL + j * OUTER_DIM + k2
+        tl.store(y_re_ptr + out, v_re)
+        tl.store(y_im_ptr + out, v_im)
+    else:
+        tl.store(y_re_ptr + base + j, v_re)
+        tl.store(y_im_ptr + base + j, v_im)
 
 
 def f2_launch(x_re, x_im, y_re, y_im, tw_re, tw_im, perm):
     """Grid: (B,). One program per length-N signal. Vanilla mode.
 
-    TODO: implement.
     """
-    raise NotImplementedError("TODO: implement f2_launch")
+    B, N = x_re.shape
+    f2_kernel[(B,)](
+        x_re, x_im, y_re, y_im, tw_re, tw_im, perm,
+        tw_re, tw_im,              # Bailey-twiddle sentinels (never read)
+        1, 0,                      # OUTER_DIM, N_TOTAL unused
+        N=N, LOG2_N=N.bit_length() - 1,
+        BAILEY_EPILOGUE=False, STRIDED_STORE=False,
+    )
 
 
 # =============================================================================
@@ -180,9 +280,15 @@ def transpose_kernel(
     """Logical (B, R, C) -> (B, C, R) transpose. Grid: (cdiv(R, BLOCK_R),
     cdiv(C, BLOCK_C), B). Each program copies a (BLOCK_R, BLOCK_C) tile.
 
-    TODO: implement.
     """
-    pass
+    r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
+    c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    base = tl.program_id(2) * R * C
+    mask = (r[:, None] < R) & (c[None, :] < C)
+    src = base + r[:, None] * C + c[None, :]     # x[b, r, c]
+    dst = base + c[None, :] * R + r[:, None]     # y[b, c, r]
+    tl.store(y_re_ptr + dst, tl.load(x_re_ptr + src, mask=mask), mask=mask)
+    tl.store(y_im_ptr + dst, tl.load(x_im_ptr + src, mask=mask), mask=mask)
 
 
 # =============================================================================
@@ -233,9 +339,58 @@ def f4_kernel_L2(
     Inline each stage's permute tuple at the call site; don't store the
     schedule in a loop variable.
 
-    TODO: implement.
     """
-    pass
+    pid = tl.program_id(0)
+    offs_b = pid * BLOCK_B + tl.arange(0, BLOCK_B)       # signals in this program
+    offs_n = tl.arange(0, 256)
+    mask = (offs_b[:, None] < B) & (offs_n[None, :] < 256)
+    x_off = offs_b[:, None] * 256 + offs_n[None, :]
+    x_re = tl.load(x_re_ptr + x_off, mask=mask, other=0.0)   # (BLOCK_B, 256) fp16
+    x_im = tl.load(x_im_ptr + x_off, mask=mask, other=0.0)
+
+    i16 = tl.arange(0, 16)
+    f_off = i16[:, None] * 16 + i16[None, :]
+    F_re = tl.load(F_re_ptr + f_off)                     # (16, 16) fp16
+    F_im = tl.load(F_im_ptr + f_off)
+
+    # ---- stage 0: tile (b, d0, d1) -> (d0, b, d1); DFT d0 -> e1; no twiddle ----
+    t_re = tl.reshape(tl.permute(tl.reshape(x_re, (BLOCK_B, 16, 16)), (1, 0, 2)),
+                      (16, BLOCK_B * 16))
+    t_im = tl.reshape(tl.permute(tl.reshape(x_im, (BLOCK_B, 16, 16)), (1, 0, 2)),
+                      (16, BLOCK_B * 16))
+    a_re, a_im = _cdot(F_re, F_im, t_re, t_im)           # fp32, layout (e1, b, d1)
+    t_re = a_re.to(tl.float16)
+    t_im = a_im.to(tl.float16)
+
+    if STAGE_STOP > 1:
+        # ---- stage 1: (e1, b, d1) -> (d1, b, e1); twiddle; DFT d1 -> e0 ----
+        t_re = tl.permute(tl.reshape(t_re, (16, BLOCK_B, 16)), (2, 1, 0))
+        t_im = tl.permute(tl.reshape(t_im, (16, BLOCK_B, 16)), (2, 1, 0))
+        tw_off = 256 + i16[:, None, None] * 16 + i16[None, None, :]   # tw[1, m=d1, c=e1]
+        w_re = tl.load(tw_re_ptr + tw_off).to(tl.float32)             # (16, 1, 16)
+        w_im = tl.load(tw_im_ptr + tw_off).to(tl.float32)
+        m_re = t_re * w_re - t_im * w_im                              # fp32
+        m_im = t_re * w_im + t_im * w_re
+        t_re = tl.reshape(m_re.to(tl.float16), (16, BLOCK_B * 16))
+        t_im = tl.reshape(m_im.to(tl.float16), (16, BLOCK_B * 16))
+        a_re, a_im = _cdot(F_re, F_im, t_re, t_im)       # fp32, layout (e0, b, e1)
+        t_re = a_re.to(tl.float16)
+        t_im = a_im.to(tl.float16)
+
+    # ---- final permute: (hi, b, lo) -> (b, hi, lo) = natural (BLOCK_B, 256) ----
+    y_re = tl.reshape(tl.permute(tl.reshape(t_re, (16, BLOCK_B, 16)), (1, 0, 2)),
+                      (BLOCK_B, 256))
+    y_im = tl.reshape(tl.permute(tl.reshape(t_im, (16, BLOCK_B, 16)), (1, 0, 2)),
+                      (BLOCK_B, 256))
+
+    if STORE_T:
+        # signal row = (r_outer, kM); write y[r_outer, k, kM]  (fused T3)
+        y_off = ((offs_b // M)[:, None] * (256 * M)
+                 + offs_n[None, :] * M + (offs_b % M)[:, None])
+    else:
+        y_off = x_off
+    tl.store(y_re_ptr + y_off, y_re, mask=mask)
+    tl.store(y_im_ptr + y_off, y_im, mask=mask)
 
 
 # =============================================================================
@@ -258,9 +413,29 @@ def dft_kernel(
     One `_cdot(x_re, x_im, MT_re, MT_im)` call replaces the four `tl.dot`
     expansions; cast its fp32 result to fp16 on store.
 
-    TODO: implement.
     """
-    pass
+    pid = tl.program_id(0)
+    offs_b = pid * BLOCK_B + tl.arange(0, BLOCK_B)
+    i16 = tl.arange(0, 16)
+    mask = (offs_b[:, None] < rows) & (i16[None, :] < R)
+    x_off = offs_b[:, None] * R + i16[None, :]
+    x_re = tl.load(x_re_ptr + x_off, mask=mask, other=0.0)   # (BLOCK_B, 16), zero-padded past R
+    x_im = tl.load(x_im_ptr + x_off, mask=mask, other=0.0)
+
+    # MT[k, n] = M[n, k] so that y[b, n] = sum_k x[b, k] * M[n, k].
+    mt_off = i16[None, :] * 16 + i16[:, None]
+    MT_re = tl.load(M_re_ptr + mt_off)
+    MT_im = tl.load(M_im_ptr + mt_off)
+
+    a_re, a_im = _cdot(x_re, x_im, MT_re, MT_im)
+
+    if STORE_T:
+        y_off = ((offs_b // M)[:, None] * (R * M)
+                 + i16[None, :] * M + (offs_b % M)[:, None])
+    else:
+        y_off = x_off
+    tl.store(y_re_ptr + y_off, a_re.to(tl.float16), mask=mask)
+    tl.store(y_im_ptr + y_off, a_im.to(tl.float16), mask=mask)
 
 
 # =============================================================================
@@ -283,9 +458,27 @@ def bailey_scale_kernel(
 
     Grid: (cdiv(m0, BLOCK_M0), cdiv(M, BLOCK_M), rows).
 
-    TODO: implement.
     """
-    pass
+    n1 = tl.program_id(0) * BLOCK_M0 + tl.arange(0, BLOCK_M0)
+    kM = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    base = tl.program_id(2) * m0 * M
+    mask = (n1[:, None] < m0) & (kM[None, :] < M)
+    tile = n1[:, None] * M + kM[None, :]
+
+    x_re = tl.load(x_re_ptr + base + tile, mask=mask, other=0.0).to(tl.float32)
+    x_im = tl.load(x_im_ptr + base + tile, mask=mask, other=0.0).to(tl.float32)
+    w_re = tl.load(tw_re_ptr + tile, mask=mask, other=0.0).to(tl.float32)
+    w_im = tl.load(tw_im_ptr + tile, mask=mask, other=0.0).to(tl.float32)
+
+    y_re = x_re * w_re - x_im * w_im
+    y_im = x_re * w_im + x_im * w_re
+
+    if STORE_T:
+        dst = base + kM[None, :] * m0 + n1[:, None]      # y[row, kM, n1]  (fused T2)
+    else:
+        dst = base + tile
+    tl.store(y_re_ptr + dst, y_re.to(tl.float16), mask=mask)
+    tl.store(y_im_ptr + dst, y_im.to(tl.float16), mask=mask)
 
 
 # =============================================================================
@@ -361,9 +554,34 @@ def f3_launch(in_re, in_im, out_re, out_im, mid_re, mid_im, plan, B):
       3. T2 (transpose): Z[b, n1, k2] -> Z'[b, k2, n1]
       4. F2-B:           length-N1 FFT over (B*N2) signals with strided store
 
-    TODO: implement.
     """
-    raise NotImplementedError("TODO: implement f3_launch")
+    N1, N2, N = plan['N1'], plan['N2'], plan['N']
+
+    # 1. T1: (B, N2, N1) -> (B, N1, N2)                       in -> mid
+    _transpose(in_re, in_im, mid_re, mid_im, B, N2, N1)
+
+    # 2. F2-A: length-N2 FFT per (b, n1) row + Bailey multiply   mid -> out
+    f2_kernel[(B * N1,)](
+        mid_re, mid_im, out_re, out_im,
+        plan['tw_re_n2'], plan['tw_im_n2'], plan['perm_n2'],
+        plan['bt_re'], plan['bt_im'],
+        N1, N,
+        N=N2, LOG2_N=plan['LOG2_N2'],
+        BAILEY_EPILOGUE=True, STRIDED_STORE=False,
+    )
+
+    # 3. T2: (B, N1, N2) -> (B, N2, N1)                       out -> mid
+    _transpose(out_re, out_im, mid_re, mid_im, B, N1, N2)
+
+    # 4. F2-B: length-N1 FFT per (b, k2) row, stored as (B, N1, N2)   mid -> out
+    f2_kernel[(B * N2,)](
+        mid_re, mid_im, out_re, out_im,
+        plan['tw_re_n1'], plan['tw_im_n1'], plan['perm_n1'],
+        plan['tw_re_n1'], plan['tw_im_n1'],    # sentinels (never read)
+        N2, N,
+        N=N1, LOG2_N=plan['LOG2_N1'],
+        BAILEY_EPILOGUE=False, STRIDED_STORE=True,
+    )
 
 
 # =============================================================================
@@ -385,9 +603,15 @@ def f5_launch(in_re, in_im, b0_re, b0_im, b1_re, b1_im, b2_re, b2_im, plan, B):
       5. FFT-B: length-256 FFT along last axis -> V[b, k2, k1]
       6. T3:    V[b, k2, k1] -> X[b, k1, k2]   (final in b0)
 
-    TODO: implement.
     """
-    raise NotImplementedError("TODO: implement f5_launch")
+    N1, N2 = plan['N1'], plan['N2']
+    _transpose(in_re, in_im, b0_re, b0_im, B, N2, N1)                 # 1. T1
+    _fft_chunk(b0_re, b0_im, b1_re, b1_im, B * N1, N2, plan)          # 2. FFT-A
+    _scale(b1_re, b1_im, b0_re, b0_im, B, N1, N2,
+           plan['bt_re'], plan['bt_im'])                              # 3. Scale
+    _transpose(b0_re, b0_im, b1_re, b1_im, B, N1, N2)                 # 4. T2
+    _fft_chunk(b1_re, b1_im, b2_re, b2_im, B * N2, N1, plan)          # 5. FFT-B
+    _transpose(b2_re, b2_im, b0_re, b0_im, B, N2, N1)                 # 6. T3
 
 
 # =============================================================================
@@ -408,9 +632,28 @@ def _f6_rec(cur_re, cur_im, rows, chunks, plan, cyc):
     Returns the (re, im) cycler-managed buffers holding the (rows, prod(chunks))
     FFT result.
 
-    TODO: implement.
     """
-    raise NotImplementedError("TODO: implement _f6_rec")
+    m0 = chunks[0]
+    if len(chunks) == 1:
+        out_re, out_im = cyc.next()
+        _fft_chunk(cur_re, cur_im, out_re, out_im, rows, m0, plan)
+        return out_re, out_im
+
+    M = math.prod(chunks[1:])
+    twr, twi = _lookup_tw(plan, m0, M, m0 * M)
+
+    t_re, t_im = cyc.next()                                   # T1
+    _transpose(cur_re, cur_im, t_re, t_im, rows, M, m0)
+    r_re, r_im = _f6_rec(t_re, t_im, rows * m0, chunks[1:], plan, cyc)   # length-M FFTs
+    s_re, s_im = cyc.next()                                   # Scale
+    _scale(r_re, r_im, s_re, s_im, rows, m0, M, twr, twi)
+    t_re, t_im = cyc.next()                                   # T2
+    _transpose(s_re, s_im, t_re, t_im, rows, m0, M)
+    f_re, f_im = cyc.next()                                   # FFT-m0
+    _fft_chunk(t_re, t_im, f_re, f_im, rows * M, m0, plan)
+    o_re, o_im = cyc.next()                                   # T3
+    _transpose(f_re, f_im, o_re, o_im, rows, M, m0)
+    return o_re, o_im
 
 
 def _f7_rec(cur_re, cur_im, rows, chunks, plan, cyc):
@@ -418,6 +661,21 @@ def _f7_rec(cur_re, cur_im, rows, chunks, plan, cyc):
     bailey_scale_kernel) and FFT-m_0+T3 fused (store_t=True, M=M on the inner
     FFT kernel). Output should be bitwise-equal to _f6_rec.
 
-    TODO: implement.
     """
-    raise NotImplementedError("TODO: implement _f7_rec")
+    m0 = chunks[0]
+    if len(chunks) == 1:
+        out_re, out_im = cyc.next()
+        _fft_chunk(cur_re, cur_im, out_re, out_im, rows, m0, plan)
+        return out_re, out_im
+
+    M = math.prod(chunks[1:])
+    twr, twi = _lookup_tw(plan, m0, M, m0 * M)
+
+    t_re, t_im = cyc.next()                                   # T1
+    _transpose(cur_re, cur_im, t_re, t_im, rows, M, m0)
+    r_re, r_im = _f7_rec(t_re, t_im, rows * m0, chunks[1:], plan, cyc)   # length-M FFTs
+    s_re, s_im = cyc.next()                                   # Scale + T2 (fused)
+    _scale(r_re, r_im, s_re, s_im, rows, m0, M, twr, twi, store_t=True)
+    o_re, o_im = cyc.next()                                   # FFT-m0 + T3 (fused)
+    _fft_chunk(s_re, s_im, o_re, o_im, rows * M, m0, plan, M=M, store_t=True)
+    return o_re, o_im
